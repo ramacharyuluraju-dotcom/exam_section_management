@@ -67,13 +67,13 @@ def fetch_all_records(table_name, select_query="*", filters=None):
     return all_data
 
 
-def fetch_ode_parent_baseline(current_cycle_id, parent_cycle_id=None):
+def fetch_ode_parent_cie(current_cycle_id, parent_cycle_id=None):
     """
-    Read-only lookup of parent/prior CIE and SEE marks for ODE child cycles.
+    Read-only lookup of parent/prior CIE marks for ODE child cycles.
     Prioritizes parent_cycle_id first, then falls back to the latest prior cycle.
     Never modifies any parent or historical cycle.
     """
-    all_results = fetch_all_records("student_results", "cycle_id, usn, course_code, cie_marks, see_raw, exam_status")
+    all_results = fetch_all_records("student_results", "cycle_id, usn, course_code, cie_marks")
     prior_rows = []
     for r in all_results:
         try:
@@ -92,32 +92,19 @@ def fetch_ode_parent_baseline(current_cycle_id, parent_cycle_id=None):
         )
     )
 
-    baseline_map = {}
+    cie_map = {}
     for r in prior_rows:
         key = (clean_str(r.get('usn')), clean_str(r.get('course_code')))
-        if not key[0] or not key[1]:
+        if not key[0] or not key[1] or key in cie_map:
             continue
-        r_cid = int(r['cycle_id'])
-        r_stat = clean_str(r.get('exam_status'))
         cie_val = safe_float(r.get('cie_marks'), None)
-        see_val = safe_float(r.get('see_raw'), None) if r_stat not in ['PENDING', 'PND'] else None
-
-        if key not in baseline_map:
-            baseline_map[key] = {
+        if cie_val is not None:
+            cie_map[key] = {
                 "cie_marks": cie_val,
-                "cie_source_cycle": r_cid if cie_val is not None else None,
-                "see_raw": see_val,
-                "see_source_cycle": r_cid if see_val is not None else None,
+                "cie_source_cycle": int(r['cycle_id'])
             }
-        else:
-            if baseline_map[key]["cie_marks"] is None and cie_val is not None:
-                baseline_map[key]["cie_marks"] = cie_val
-                baseline_map[key]["cie_source_cycle"] = r_cid
-            if baseline_map[key]["see_raw"] is None and see_val is not None:
-                baseline_map[key]["see_raw"] = see_val
-                baseline_map[key]["see_source_cycle"] = r_cid
 
-    return baseline_map
+    return cie_map
 
 
 # ==========================================
@@ -458,7 +445,7 @@ if is_ode_cycle:
         t_ode_sync, t2, t3, t4, t6, t7, t_rev = st.tabs([
             "1. Parent CIE Sync",
             "2. Bundle Decoder",
-            "3. ODE SEE Upload (Max Rule)",
+            "3. ODE SEE Upload",
             "4. Grading Engine",
             "5. Publish Ledgers",
             "6. CoE Dashboard",
@@ -469,7 +456,7 @@ if is_ode_cycle:
         t_ode_sync, t2, t3, t4, t6, t7 = st.tabs([
             "1. Parent CIE Sync",
             "2. Bundle Decoder",
-            "3. ODE SEE Upload (Max Rule)",
+            "3. ODE SEE Upload",
             "4. Grading Engine",
             "5. Publish Ledgers",
             "6. CoE Dashboard"
@@ -514,7 +501,7 @@ if show_ode_sync:
                     if not curr_regs:
                         st.warning(f"No course registrations found for ODE Cycle {selected_cycle_id}.")
                     else:
-                        baseline_map = fetch_ode_parent_baseline(selected_cycle_id, parent_id)
+                        cie_map = fetch_ode_parent_cie(selected_cycle_id, parent_id)
 
                         # Fetch existing rows in the ODE child cycle to preserve already-uploaded SEE/statuses
                         existing_ode_rows = fetch_all_records("student_results", "usn, course_code, cie_marks, see_raw, exam_status, grade", filters={"cycle_id": selected_cycle_id})
@@ -533,7 +520,7 @@ if show_ode_sync:
                                 continue
                             seen_pairs.add((u, c))
 
-                            base = baseline_map.get((u, c))
+                            base = cie_map.get((u, c))
                             parent_cie = base["cie_marks"] if base else None
                             src_cid = base["cie_source_cycle"] if base else None
 
@@ -912,16 +899,16 @@ if show_decoder:
                         st.error(f"Error: {e}")
 
 # ----------------------------------------------------
-# TAB BLOCK: SEE CONSOLIDATION (Regular, Make-up & ODE Max Rule)
+# TAB BLOCK: SEE CONSOLIDATION (Regular, Make-up & ODE)
 # ----------------------------------------------------
 if show_see:
     with t3:
         if is_ode_cycle:
-            st.subheader(f"⚡ ODE SEE Marks Consolidation (Max Rule — Cycle {selected_cycle_id})")
+            st.subheader(f"⚡ ODE SEE Marks Consolidation (Cycle {selected_cycle_id})")
             st.info(
-                "**ODE Max-Rule Engine Active:**\n"
-                "* **PRESENT:** Compares the new ODE SEE mark against the parent/prior cycle SEE mark and stores **`MAX(Parent SEE, ODE SEE)`** strictly inside this ODE cycle.\n"
-                "* **ABSENT / MP / WH:** Records the exact ODE status (`AB`, `MP`, `WH`) strictly in this ODE cycle.\n"
+                "**ODE Independent Attempt Rules:**\n"
+                f"* **Fresh SEE Score:** Records the exact SEE marks scored in this ODE examination strictly inside Cycle **{selected_cycle_id}**.\n"
+                "* **ABSENT / MP / WH:** Records the exact ODE status (`AB`, `MP`, `WH`) strictly in this cycle.\n"
                 "* **Parent Cycle Safety:** Zero records are modified in the parent cycle."
             )
         else:
@@ -943,13 +930,8 @@ if show_see:
                     with st.spinner("Validating against registrations..."):
                         regs = fetch_all_records("course_registrations", "usn, course_code", {"cycle_id": selected_cycle_id})
                         valid_pairs = set((str(r['usn']).strip().upper(), str(r['course_code']).strip().upper()) for r in regs)
-
-                        # Load parent/prior SEE baseline if ODE cycle
-                        parent_baseline = fetch_ode_parent_baseline(selected_cycle_id, parent_id) if is_ode_cycle else {}
                         
-                        records, audit_records, ignored_count = [], [], 0
-                        ode_stats = {"upgraded": 0, "retained_parent": 0, "non_present": 0}
-
+                        records, ignored_count = [], 0
                         for _, r in df_see.iterrows():
                             usn, cc = clean_str(r[usn_col]), clean_str(r[cc_col])
                             if (usn, cc) in valid_pairs:
@@ -974,53 +956,13 @@ if show_see:
                                     except:
                                         raw_see = None
 
-                                final_see = raw_see
-
-                                # 🟢 APPLY ODE MAX RULE (Strictly inside child cycle)
-                                if is_ode_cycle:
-                                    base = parent_baseline.get((usn, cc), {})
-                                    parent_see = base.get("see_raw")
-                                    src_cid = base.get("see_source_cycle")
-
-                                    if stat in ['ABSENT', 'MALPRACTICE', 'WITHHELD']:
-                                        final_see = None
-                                        ode_stats["non_present"] += 1
-                                        audit_records.append({
-                                            "cycle_id": selected_cycle_id,
-                                            "usn": usn,
-                                            "course_code": cc,
-                                            "change_type": f"ODE SEE - {stat}",
-                                            "old_see": parent_see if parent_see is not None else 0,
-                                            "new_see": 0,
-                                            "reason": f"Student marked {stat} in ODE Cycle {selected_cycle_id}. Status kept strictly in ODE cycle."
-                                        })
-                                    elif raw_see is not None:
-                                        if parent_see is not None and parent_see > raw_see:
-                                            final_see = parent_see
-                                            ode_stats["retained_parent"] += 1
-                                            audit_records.append({
-                                                "cycle_id": selected_cycle_id,
-                                                "usn": usn,
-                                                "course_code": cc,
-                                                "change_type": "ODE SEE - RETAINED MAX",
-                                                "old_see": parent_see,
-                                                "new_see": final_see,
-                                                "reason": f"ODE Max Rule: Parent Cycle {src_cid} SEE ({parent_see}) > ODE SEE ({raw_see}). Retained {final_see} in Cycle {selected_cycle_id}."
-                                            })
-                                        else:
-                                            final_see = raw_see
-                                            ode_stats["upgraded"] += 1
-                                            audit_records.append({
-                                                "cycle_id": selected_cycle_id,
-                                                "usn": usn,
-                                                "course_code": cc,
-                                                "change_type": "ODE SEE - UPGRADED",
-                                                "old_see": parent_see if parent_see is not None else 0,
-                                                "new_see": final_see,
-                                                "reason": f"ODE Max Rule: ODE SEE ({raw_see}) >= Parent Cycle {src_cid} SEE ({parent_see}). Applied {final_see} in Cycle {selected_cycle_id}."
-                                            })
-
-                                records.append({"cycle_id": selected_cycle_id, "usn": usn, "course_code": cc, "see_raw": final_see, "exam_status": stat})
+                                records.append({
+                                    "cycle_id": selected_cycle_id,
+                                    "usn": usn,
+                                    "course_code": cc,
+                                    "see_raw": raw_see,
+                                    "exam_status": stat
+                                })
                             else:
                                 ignored_count += 1
                                 
@@ -1029,22 +971,7 @@ if show_see:
                         else:
                             for i in range(0, len(records), 500):
                                 supabase.table("student_results").upsert(records[i:i + 500]).execute()
-
-                            if audit_records:
-                                for i in range(0, len(audit_records), 500):
-                                    try:
-                                        supabase.table("marks_audit_log").insert(audit_records[i:i + 500]).execute()
-                                    except:
-                                        pass
-
                             st.success(f"✅ Successfully uploaded {len(records)} valid SEE records strictly into Cycle {selected_cycle_id}.")
-
-                            if is_ode_cycle:
-                                oc1, oc2, oc3 = st.columns(3)
-                                oc1.metric("⬆️ Upgraded (ODE ≥ Parent)", ode_stats["upgraded"])
-                                oc2.metric("🛡️ Retained Higher Parent SEE", ode_stats["retained_parent"])
-                                oc3.metric("🚫 Absent / MP / WH (ODE)", ode_stats["non_present"])
-
                             if ignored_count > 0:
                                 st.warning(f"⚠️ Blocked {ignored_count} unregistered records.")
 
@@ -1060,35 +987,6 @@ if show_see:
                         st.error(f"❌ Student {s_usn} is NOT registered for {s_cc}.")
                     else:
                         final_manual_see = None if s_stat in ["ABSENT", "MALPRACTICE", "WITHHELD"] else s_marks
-                        info_msg = f"✅ Saved strictly to Cycle {selected_cycle_id}."
-
-                        if is_ode_cycle:
-                            parent_baseline = fetch_ode_parent_baseline(selected_cycle_id, parent_id)
-                            base = parent_baseline.get((s_usn, s_cc), {})
-                            parent_see = base.get("see_raw")
-                            src_cid = base.get("see_source_cycle")
-
-                            if s_stat == "PRESENT" and parent_see is not None and parent_see > s_marks:
-                                final_manual_see = parent_see
-                                info_msg = f"🛡️ ODE Max Rule Applied (Cycle {selected_cycle_id}): Parent Cycle {src_cid} SEE ({parent_see}) > ODE SEE ({s_marks}). Retained **{parent_see}**."
-                            elif s_stat == "PRESENT":
-                                info_msg = f"✅ ODE Max Rule Applied (Cycle {selected_cycle_id}): Saved ODE SEE **{s_marks}** (Parent SEE: {parent_see if parent_see is not None else 'N/A'})."
-                            else:
-                                info_msg = f"✅ Recorded **{s_stat}** strictly in ODE Cycle {selected_cycle_id}."
-
-                            try:
-                                supabase.table("marks_audit_log").insert({
-                                    "cycle_id": selected_cycle_id,
-                                    "usn": s_usn,
-                                    "course_code": s_cc,
-                                    "change_type": f"ODE SEE MANUAL - {s_stat}",
-                                    "old_see": parent_see if parent_see is not None else 0,
-                                    "new_see": final_manual_see if final_manual_see is not None else 0,
-                                    "reason": f"Manual ODE entry ({s_marks}, {s_stat}) vs Parent ({parent_see}) -> Final: {final_manual_see}"
-                                }).execute()
-                            except:
-                                pass
-
                         supabase.table("student_results").upsert({
                             "cycle_id": selected_cycle_id,
                             "usn": s_usn,
@@ -1096,7 +994,7 @@ if show_see:
                             "see_raw": final_manual_see,
                             "exam_status": s_stat
                         }).execute()
-                        st.success(info_msg)
+                        st.success(f"✅ Saved strictly to Cycle {selected_cycle_id}.")
 
 # ----------------------------------------------------
 # TAB BLOCK: GRADING ENGINE (Used in ALL Contexts)
@@ -1105,7 +1003,7 @@ if show_grading:
     with t4:
         st.subheader("Result & Grading Processor")
         if is_ode_cycle:
-            st.caption(f"Grades will be computed strictly for ODE Cycle {selected_cycle_id} using synced Parent CIE marks and Max-Rule ODE SEE marks.")
+            st.caption(f"Grades will be computed strictly for ODE Cycle {selected_cycle_id} using synced Parent CIE marks and actual ODE SEE marks scored in this sitting.")
         if st.button("⚙️ Execute Master Grading Algorithm", type="primary"):
             with st.spinner("Processing ALL records (bypassing 1000 row limit)..."):
                 try:
