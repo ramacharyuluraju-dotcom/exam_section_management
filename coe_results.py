@@ -34,17 +34,18 @@ def find_column(df, candidates):
             return df.columns[cols.index(candidate.upper())]
     return None
 
+
 def safe_float(val, default):
     if val is None:
-        return float(default)
+        return float(default) if default is not None else None
     try:
         if pd.isna(val):
-            return float(default)
+            return float(default) if default is not None else None
         if str(val).strip() == "":
-            return float(default)
+            return float(default) if default is not None else None
         return float(val)
     except:
-        return float(default)
+        return float(default) if default is not None else None
 
 
 def fetch_all_records(table_name, select_query="*", filters=None):
@@ -65,6 +66,60 @@ def fetch_all_records(table_name, select_query="*", filters=None):
         start += step
     return all_data
 
+
+def fetch_ode_parent_baseline(current_cycle_id, parent_cycle_id=None):
+    """
+    Read-only lookup of parent/prior CIE and SEE marks for ODE child cycles.
+    Prioritizes parent_cycle_id first, then falls back to the latest prior cycle.
+    Never modifies any parent or historical cycle.
+    """
+    all_results = fetch_all_records("student_results", "cycle_id, usn, course_code, cie_marks, see_raw, exam_status")
+    prior_rows = []
+    for r in all_results:
+        try:
+            r_cid = int(r['cycle_id'])
+        except:
+            continue
+        if r_cid == int(current_cycle_id):
+            continue
+        prior_rows.append(r)
+
+    # Sort: parent_cycle_id first, then highest prior cycle_id descending
+    prior_rows.sort(
+        key=lambda x: (
+            0 if (parent_cycle_id is not None and int(x['cycle_id']) == int(parent_cycle_id)) else 1,
+            -int(x['cycle_id'])
+        )
+    )
+
+    baseline_map = {}
+    for r in prior_rows:
+        key = (clean_str(r.get('usn')), clean_str(r.get('course_code')))
+        if not key[0] or not key[1]:
+            continue
+        r_cid = int(r['cycle_id'])
+        r_stat = clean_str(r.get('exam_status'))
+        cie_val = safe_float(r.get('cie_marks'), None)
+        see_val = safe_float(r.get('see_raw'), None) if r_stat not in ['PENDING', 'PND'] else None
+
+        if key not in baseline_map:
+            baseline_map[key] = {
+                "cie_marks": cie_val,
+                "cie_source_cycle": r_cid if cie_val is not None else None,
+                "see_raw": see_val,
+                "see_source_cycle": r_cid if see_val is not None else None,
+            }
+        else:
+            if baseline_map[key]["cie_marks"] is None and cie_val is not None:
+                baseline_map[key]["cie_marks"] = cie_val
+                baseline_map[key]["cie_source_cycle"] = r_cid
+            if baseline_map[key]["see_raw"] is None and see_val is not None:
+                baseline_map[key]["see_raw"] = see_val
+                baseline_map[key]["see_source_cycle"] = r_cid
+
+    return baseline_map
+
+
 # ==========================================
 # 2. UNIVERSAL GRADING ALGORITHM
 # ==========================================
@@ -77,7 +132,15 @@ def apply_grading_rules(cie_raw, see_raw, status, credits, max_cie=50, max_see=5
     else:
         status = str(status).strip().upper()
 
-    # 2. Auto-Heal Status (Only if marks > 0. A 0 could be a DB default for missing)
+    # 2. Handle Explicit Non-Present Statuses FIRST (before missing see_raw check)
+    if status in ['ABSENT', 'AB']:
+        return 0, 0, 'AB', 0, False, 'ABSENT'
+    if status in ['MALPRACTICE', 'MP']:
+        return 0, 0, 'MP', 0, False, 'MALPRACTICE'
+    if status in ['WITHHELD', 'WH']:
+        return 0, 0, 'WH', 0, False, 'WITHHELD'
+
+    # 3. Auto-Heal Status (Only if marks > 0. A 0 could be a DB default for missing)
     if not is_internal_only:
         if safe_float(see_raw, -1.0) > 0 and status in ['PENDING', 'PND']:
             status = 'PRESENT'
@@ -85,20 +148,13 @@ def apply_grading_rules(cie_raw, see_raw, status, credits, max_cie=50, max_see=5
         if safe_float(cie_raw, -1.0) > 0 and status in ['PENDING', 'PND']:
             status = 'PRESENT'
 
-    # 3. Handle Pending / Missing Marks gracefully
+    # 4. Handle Pending / Missing Marks gracefully
     if not is_internal_only:
         if status in ['PENDING', 'PND'] or pd.isna(see_raw) or see_raw is None or str(see_raw).strip() == "":
             return 0, safe_float(cie_raw, 0.0), 'PND', 0, False, 'PENDING'
     else:
         if status in ['PENDING', 'PND'] or pd.isna(cie_raw) or cie_raw is None or str(cie_raw).strip() == "":
             return 0, 0, 'PND', 0, False, 'PENDING'
-            
-    if status in ['ABSENT', 'AB']:
-        return 0, 0, 'AB', 0, False, 'ABSENT'
-    if status in ['MALPRACTICE', 'MP']:
-        return 0, 0, 'MP', 0, False, 'MALPRACTICE'
-    if status in ['WITHHELD', 'WH']:
-        return 0, 0, 'WH', 0, False, 'WITHHELD'
 
     cie = math.ceil(safe_float(cie_raw, 0.0))
     see_raw_val = safe_float(see_raw, 0.0)
@@ -138,7 +194,7 @@ def apply_grading_rules(cie_raw, see_raw, status, credits, max_cie=50, max_see=5
         return see_scaled, total, 'F', 0, False, status
         
     total_max = max_cie + max_see
-    pct = total / total_max
+    pct = total / total_max if total_max > 0 else 0
     
     if is_pg:
         if pct >= 0.90: return see_scaled, total, 'O', 10, True, status
@@ -201,6 +257,7 @@ def vtu_third_val_logic(m1, m2, m3):
         candidates.append(max(m1, m3))
 
     return max(candidates)
+
 
 # ==========================================
 # 3. PDF MARKS CARD & A3 LEDGER GENERATORS
@@ -271,6 +328,7 @@ def generate_marks_card_pdf(buffer, usn, name, results_list, sgpa, has_pending=F
     
     doc.build(elements)
 
+
 def generate_a3_excel_ledger(b_name, b_df, course_list, branch_name_map, active_cycle_name):
     output = io.BytesIO()
     workbook = xlsxwriter.Workbook(output, {'in_memory': True})
@@ -339,7 +397,7 @@ def generate_a3_excel_ledger(b_name, b_df, course_list, branch_name_map, active_
             if pd.isna(tot) or tot == "": tot = "-"
             if pd.isna(grd) or grd == "": grd = "-"
             
-            fmt = fail_format if str(grd) in ['F', 'AB', 'NP', 'PND', 'PENDING'] else cell_center
+            fmt = fail_format if str(grd) in ['F', 'AB', 'MP', 'WH', 'NP', 'PND', 'PENDING'] else cell_center
             worksheet.write(row_idx, c_col, cie, cell_center)
             worksheet.write(row_idx, c_col + 1, see, cell_center)
             worksheet.write(row_idx, c_col + 2, tot, cell_center)
@@ -360,6 +418,7 @@ def generate_a3_excel_ledger(b_name, b_df, course_list, branch_name_map, active_
     workbook.close()
     return output.getvalue()
 
+
 # ==========================================
 # 4. MAIN UI FLOW & CONTEXT AWARENESS
 # ==========================================
@@ -374,18 +433,50 @@ exam_type = cycle_info[0].get('exam_type', 'Regular') if cycle_info else 'Regula
 status_code = cycle_info[0].get('status_code', 1) if cycle_info else 1
 parent_id = cycle_info[0].get('parent_cycle_id') if cycle_info else None
 
+is_ode_cycle = (
+    str(exam_type).strip().upper() == 'ODE'
+    or 'ODE' in str(active_cycle_name).upper()
+    or 'ON-DEMAND' in str(active_cycle_name).upper()
+)
+
 st.title("🏆 Results & Grading Engine")
 
 if status_code >= 11:
-    st.warning(f"📍 **Active Context:** Revaluation Phase (Phase {status_code}). Cycle: **{active_cycle_name}**")
+    st.warning(f"📍 **Active Context:** Revaluation Phase (Phase {status_code}). Cycle: **{active_cycle_name}** (Cycle ID: {selected_cycle_id})")
+elif is_ode_cycle:
+    parent_label = f"Parent Cycle ID: **{parent_id}**" if parent_id else "Latest Prior Attempt Fallback"
+    st.info(f"⚡ **Active ODE Child Cycle:** **{active_cycle_name}** (Cycle ID: **{selected_cycle_id}**) | CIE Source: {parent_label} | **Parent cycle is strictly read-only.**")
 else:
     st.info(f"📍 **Active Context:** Processing {exam_type} data strictly for Cycle: **{active_cycle_name}**")
 
 # 🟢 DYNAMIC TAB ROUTING SYSTEM 🟢
 show_cie, show_decoder, show_see, show_grading, show_mod, show_ledgers, show_dashboard = False, False, False, False, False, False, False
-show_makeup, show_reval = False, False
+show_makeup, show_ode_sync, show_reval = False, False, False
 
-if exam_type in ['Regular', 'Regular + Arrear (Concurrent)']:
+if is_ode_cycle:
+    if status_code >= 11:
+        t_ode_sync, t2, t3, t4, t6, t7, t_rev = st.tabs([
+            "1. Parent CIE Sync",
+            "2. Bundle Decoder",
+            "3. ODE SEE Upload (Max Rule)",
+            "4. Grading Engine",
+            "5. Publish Ledgers",
+            "6. CoE Dashboard",
+            "7. Revaluation Engine"
+        ])
+        show_reval = True
+    else:
+        t_ode_sync, t2, t3, t4, t6, t7 = st.tabs([
+            "1. Parent CIE Sync",
+            "2. Bundle Decoder",
+            "3. ODE SEE Upload (Max Rule)",
+            "4. Grading Engine",
+            "5. Publish Ledgers",
+            "6. CoE Dashboard"
+        ])
+    show_ode_sync, show_decoder, show_see, show_grading, show_ledgers, show_dashboard = True, True, True, True, True, True
+
+elif exam_type in ['Regular', 'Regular + Arrear (Concurrent)']:
     if status_code >= 11:
         t1, t2, t3, t4, t5, t6, t7, t_rev = st.tabs(["1. CIE Consolidator", "2. Bundle Decoder", "3. SEE Consolidator", "4. Grading Engine", "5. Moderation", "6. Publish Ledgers", "7. CoE Dashboard", "8. Revaluation Engine"])
         show_reval = True
@@ -404,7 +495,129 @@ elif exam_type in ['Make-up', 'Supplementary', 'Supplementary (Arrear Only)', 'S
     show_makeup, show_see, show_grading, show_ledgers, show_dashboard = True, True, True, True, True
 
 # ----------------------------------------------------
-# TAB BLOCK: CIE ENTRY 
+# TAB BLOCK: ODE PARENT CIE SYNC (Strictly Child Cycle)
+# ----------------------------------------------------
+if show_ode_sync:
+    with t_ode_sync:
+        st.subheader(f"⚡ Sync Parent CIE Marks into ODE Cycle (ID: {selected_cycle_id})")
+        st.info(
+            "**ODE Child-Cycle Sync Rules:**\n"
+            f"* **CIE & Attendance Inheritance:** Copies `cie_marks` from Parent Cycle (`{parent_id if parent_id else 'Auto-detect latest prior cycle'}`) into Cycle **{selected_cycle_id}**.\n"
+            "* **Parent Protection:** Strictly read-only on the parent cycle—zero changes are written to parent records.\n"
+            "* **Existing ODE Safety Lock:** Any ODE row that already has SEE marks or an exam status (`PRESENT`/`ABSENT`/`MP`/`WH`) will **never** be reset to `PENDING`."
+        )
+
+        if st.button("⚡ Auto-Sync Parent CIEs for ODE Registrations", type="primary", use_container_width=True, key="ode_sync_btn"):
+            with st.spinner(f"Syncing parent CIE marks into ODE Cycle {selected_cycle_id}..."):
+                try:
+                    curr_regs = fetch_all_records("course_registrations", "usn, course_code", filters={"cycle_id": selected_cycle_id})
+                    if not curr_regs:
+                        st.warning(f"No course registrations found for ODE Cycle {selected_cycle_id}.")
+                    else:
+                        baseline_map = fetch_ode_parent_baseline(selected_cycle_id, parent_id)
+
+                        # Fetch existing rows in the ODE child cycle to preserve already-uploaded SEE/statuses
+                        existing_ode_rows = fetch_all_records("student_results", "usn, course_code, cie_marks, see_raw, exam_status, grade", filters={"cycle_id": selected_cycle_id})
+                        existing_ode_map = {(clean_str(r['usn']), clean_str(r['course_code'])): r for r in existing_ode_rows}
+
+                        new_insert_payload = []
+                        cie_backfill_updates = []
+                        missing_cie_rows = []
+                        parent_hits, fallback_hits, preserved_count = 0, 0, 0
+                        seen_pairs = set()
+
+                        for reg in curr_regs:
+                            u = clean_str(reg['usn'])
+                            c = clean_str(reg['course_code'])
+                            if (u, c) in seen_pairs:
+                                continue
+                            seen_pairs.add((u, c))
+
+                            base = baseline_map.get((u, c))
+                            parent_cie = base["cie_marks"] if base else None
+                            src_cid = base["cie_source_cycle"] if base else None
+
+                            if parent_cie is None:
+                                missing_cie_rows.append({"USN": u, "Course Code": c, "Reason": "No prior CIE found in student_results"})
+                                continue
+
+                            if parent_id is not None and src_cid == int(parent_id):
+                                parent_hits += 1
+                            else:
+                                fallback_hits += 1
+
+                            if (u, c) in existing_ode_map:
+                                ex = existing_ode_map[(u, c)]
+                                if ex.get('cie_marks') is None or pd.isna(ex.get('cie_marks')):
+                                    cie_backfill_updates.append((u, c, parent_cie))
+                                else:
+                                    preserved_count += 1
+                            else:
+                                new_insert_payload.append({
+                                    "cycle_id": selected_cycle_id,
+                                    "usn": u,
+                                    "course_code": c,
+                                    "cie_marks": parent_cie,
+                                    "exam_status": "PENDING",
+                                    "grade": "PND"
+                                })
+
+                        # 1. Insert brand-new ODE rows
+                        if new_insert_payload:
+                            for i in range(0, len(new_insert_payload), 500):
+                                supabase.table("student_results").upsert(new_insert_payload[i:i + 500]).execute()
+
+                        # 2. Backfill CIE ONLY on existing ODE rows that were missing CIE (never touches see_raw or status)
+                        for u, c, cie_val in cie_backfill_updates:
+                            supabase.table("student_results").update({"cie_marks": cie_val}).eq("cycle_id", selected_cycle_id).eq("usn", u).eq("course_code", c).execute()
+
+                        st.success(f"✅ Parent CIE Sync Complete for ODE Cycle {selected_cycle_id}!")
+                        sc1, sc2, sc3, sc4 = st.columns(4)
+                        sc1.metric("New ODE Rows Created", len(new_insert_payload))
+                        sc2.metric("CIE Backfilled (Safe)", len(cie_backfill_updates))
+                        sc3.metric("Already Synced (Protected)", preserved_count)
+                        sc4.metric("Missing Historical CIE", len(missing_cie_rows))
+
+                        st.caption(f"Matched from Parent Cycle: {parent_hits} | Matched from Earlier Historical Cycle: {fallback_hits}")
+
+                        if missing_cie_rows:
+                            st.warning("⚠️ The following ODE registrations had no prior CIE mark in the database. Verify their USN/Course Code or enter manually below:")
+                            df_miss = pd.DataFrame(missing_cie_rows)
+                            st.dataframe(df_miss, use_container_width=True, hide_index=True)
+                            st.download_button(
+                                "📥 Download Missing CIE List (CSV)",
+                                df_miss.to_csv(index=False).encode('utf-8'),
+                                f"ODE_Missing_CIE_Cycle_{selected_cycle_id}.csv",
+                                "text/csv",
+                                key="ode_miss_cie_dl"
+                            )
+                except Exception as e:
+                    st.error(f"❌ Error syncing ODE CIEs: {e}")
+
+        st.divider()
+        with st.expander("🛠️ Manual CIE Fallback (Only if a student's parent CIE was missing in DB)"):
+            with st.form("manual_ode_cie"):
+                col_oc1, col_oc2, col_oc3 = st.columns(3)
+                o_usn = col_oc1.text_input("USN", key="ode_m_usn").strip().upper()
+                o_cc = col_oc2.text_input("Course Code", key="ode_m_cc").strip().upper()
+                o_marks = col_oc3.number_input("Carried-Forward CIE Marks", min_value=0.0, max_value=100.0, value=0.0, step=0.5, key="ode_m_marks")
+                if st.form_submit_button("Save CIE into ODE Cycle Only"):
+                    regs = supabase.table("course_registrations").select("*").eq("cycle_id", selected_cycle_id).eq("usn", o_usn).eq("course_code", o_cc).execute().data
+                    if not regs:
+                        st.error(f"❌ Student {o_usn} is NOT registered for {o_cc} in ODE Cycle {selected_cycle_id}.")
+                    else:
+                        ex_check = supabase.table("student_results").select("usn").eq("cycle_id", selected_cycle_id).eq("usn", o_usn).eq("course_code", o_cc).execute().data
+                        if ex_check:
+                            supabase.table("student_results").update({"cie_marks": o_marks}).eq("cycle_id", selected_cycle_id).eq("usn", o_usn).eq("course_code", o_cc).execute()
+                        else:
+                            supabase.table("student_results").insert({
+                                "cycle_id": selected_cycle_id, "usn": o_usn, "course_code": o_cc,
+                                "cie_marks": o_marks, "exam_status": "PENDING", "grade": "PND"
+                            }).execute()
+                        st.success(f"✅ Saved CIE mark ({o_marks}) strictly in ODE Cycle {selected_cycle_id}.")
+
+# ----------------------------------------------------
+# TAB BLOCK: CIE ENTRY (REGULAR)
 # ----------------------------------------------------
 if show_cie:
     with t1:
@@ -499,7 +712,6 @@ if show_makeup:
     with t_mu:
         st.subheader("🔄 Synchronize & Upload CIE Marks")
         
-        # --- SECTION 1: AUTO-SYNC (For Rule 2 & 3) ---
         st.info(
             "**Intelligent Sync Active:**\n"
             "* **Rule 2 & Rule 3:** CIE marks will be automatically pulled from the student's latest historical attempt.\n"
@@ -510,33 +722,22 @@ if show_makeup:
         if st.button("⚡ Auto-Sync Historical CIEs", type="primary", use_container_width=True):
             with st.spinner(f"Scanning database and syncing CIEs for Cycle {selected_cycle_id}..."):
                 try:
-                    # 1. Fetch all course registrations for the current summer/makeup cycle
                     curr_regs = fetch_all_records("course_registrations", "usn, course_code", filters={"cycle_id": selected_cycle_id})
                     
                     if not curr_regs:
                         st.warning("No course registrations found for this cycle.")
                     else:
-                        # 2. Fetch all historical student results
                         all_results = fetch_all_records("student_results", "cycle_id, usn, course_code, cie_marks")
-                        
-                        # 3. Find the LATEST historical CIE mark for each USN + Course Code
                         historical_map = {}
-                        
-                        # Sort by cycle_id descending so the first record we hit is the absolute latest attempt
                         all_results_sorted = sorted(all_results, key=lambda x: int(x['cycle_id']), reverse=True)
                         
                         for r in all_results_sorted:
-                            # Skip the current active cycle itself
                             if int(r['cycle_id']) == int(selected_cycle_id):
                                 continue
-                                
                             key = (str(r['usn']).strip().upper(), str(r['course_code']).strip().upper())
-                            
-                            # Only capture if we haven't seen it yet (latest attempt) and it has a valid mark
                             if key not in historical_map and r.get('cie_marks') is not None:
                                 historical_map[key] = float(r['cie_marks'])
                         
-                        # 4. Map the latest CIE marks to the current registrations
                         payload = []
                         sync_count = 0
                         missing_count = 0
@@ -558,7 +759,6 @@ if show_makeup:
                             else:
                                 missing_count += 1
 
-                        # 5. Execute the Upsert Batch
                         if payload:
                             for i in range(0, len(payload), 500):
                                 supabase.table("student_results").upsert(payload[i:i+500]).execute()
@@ -576,7 +776,6 @@ if show_makeup:
                     
         st.divider()
 
-        # --- SECTION 2: FRESH UPLOAD (For Rule 1) ---
         st.subheader("📤 Upload Fresh CIE Marks (Rule 1)")
         st.write("Upload brand-new internal marks for students who attended Summer classes (Rule 1).")
         
@@ -628,7 +827,7 @@ if show_makeup:
                         st.success("✅ Saved fresh CIE mark.")
 
 # ----------------------------------------------------
-# TAB BLOCK: BUNDLE DECODER
+# TAB BLOCK: BUNDLE DECODER (Used in Regular & ODE)
 # ----------------------------------------------------
 if show_decoder:
     with t2:
@@ -685,10 +884,13 @@ if show_decoder:
                                 
                                 if m_val in ['AB', 'ABSENT']:
                                     stat = 'ABSENT'
+                                    raw_see = None
                                 elif m_val in ['MP', 'MAL', 'MALPRACTICE']:
                                     stat = 'MALPRACTICE'
+                                    raw_see = None
                                 elif m_val in ['WH', 'WITHHELD']:
                                     stat = 'WITHHELD'
+                                    raw_see = None
                                 elif m_val == 'NAN' or m_val == '':
                                     stat = 'PRESENT'
                                 else:
@@ -710,11 +912,21 @@ if show_decoder:
                         st.error(f"Error: {e}")
 
 # ----------------------------------------------------
-# TAB BLOCK: SEE CONSOLIDATION (Used in Reg & Make-up)
+# TAB BLOCK: SEE CONSOLIDATION (Regular, Make-up & ODE Max Rule)
 # ----------------------------------------------------
 if show_see:
     with t3:
-        st.subheader("SEE Marks Consolidation")
+        if is_ode_cycle:
+            st.subheader(f"⚡ ODE SEE Marks Consolidation (Max Rule — Cycle {selected_cycle_id})")
+            st.info(
+                "**ODE Max-Rule Engine Active:**\n"
+                "* **PRESENT:** Compares the new ODE SEE mark against the parent/prior cycle SEE mark and stores **`MAX(Parent SEE, ODE SEE)`** strictly inside this ODE cycle.\n"
+                "* **ABSENT / MP / WH:** Records the exact ODE status (`AB`, `MP`, `WH`) strictly in this ODE cycle.\n"
+                "* **Parent Cycle Safety:** Zero records are modified in the parent cycle."
+            )
+        else:
+            st.subheader("SEE Marks Consolidation")
+
         col_s1, col_s2 = st.columns(2)
         with col_s1:
             f_see = st.file_uploader("Upload CSV (Required: usn, course_code, see_marks, status)", type='csv', key="see_up")
@@ -731,28 +943,84 @@ if show_see:
                     with st.spinner("Validating against registrations..."):
                         regs = fetch_all_records("course_registrations", "usn, course_code", {"cycle_id": selected_cycle_id})
                         valid_pairs = set((str(r['usn']).strip().upper(), str(r['course_code']).strip().upper()) for r in regs)
+
+                        # Load parent/prior SEE baseline if ODE cycle
+                        parent_baseline = fetch_ode_parent_baseline(selected_cycle_id, parent_id) if is_ode_cycle else {}
                         
-                        records, ignored_count = [], 0
+                        records, audit_records, ignored_count = [], [], 0
+                        ode_stats = {"upgraded": 0, "retained_parent": 0, "non_present": 0}
+
                         for _, r in df_see.iterrows():
                             usn, cc = clean_str(r[usn_col]), clean_str(r[cc_col])
                             if (usn, cc) in valid_pairs:
                                 stat = clean_str(r[stat_col]) if stat_col else "PRESENT"
+                                if not stat or stat == "NAN":
+                                    stat = "PRESENT"
                                 m_val = str(r[m_col]).strip().upper()
                                 raw_see = None
                                 
-                                if m_val in ['AB', 'ABSENT']:
+                                if m_val in ['AB', 'ABSENT'] or stat in ['AB', 'ABSENT']:
                                     stat = 'ABSENT'
-                                elif m_val in ['MP', 'MAL']:
+                                    raw_see = None
+                                elif m_val in ['MP', 'MAL', 'MALPRACTICE'] or stat in ['MP', 'MAL', 'MALPRACTICE']:
                                     stat = 'MALPRACTICE'
-                                elif m_val in ['WH']:
+                                    raw_see = None
+                                elif m_val in ['WH', 'WITHHELD'] or stat in ['WH', 'WITHHELD']:
                                     stat = 'WITHHELD'
+                                    raw_see = None
                                 elif pd.notna(r[m_col]) and m_val != 'NAN' and m_val != '':
                                     try:
                                         raw_see = float(m_val)
                                     except:
                                         raw_see = None
 
-                                records.append({"cycle_id": selected_cycle_id, "usn": usn, "course_code": cc, "see_raw": raw_see, "exam_status": stat})
+                                final_see = raw_see
+
+                                # 🟢 APPLY ODE MAX RULE (Strictly inside child cycle)
+                                if is_ode_cycle:
+                                    base = parent_baseline.get((usn, cc), {})
+                                    parent_see = base.get("see_raw")
+                                    src_cid = base.get("see_source_cycle")
+
+                                    if stat in ['ABSENT', 'MALPRACTICE', 'WITHHELD']:
+                                        final_see = None
+                                        ode_stats["non_present"] += 1
+                                        audit_records.append({
+                                            "cycle_id": selected_cycle_id,
+                                            "usn": usn,
+                                            "course_code": cc,
+                                            "change_type": f"ODE SEE - {stat}",
+                                            "old_see": parent_see if parent_see is not None else 0,
+                                            "new_see": 0,
+                                            "reason": f"Student marked {stat} in ODE Cycle {selected_cycle_id}. Status kept strictly in ODE cycle."
+                                        })
+                                    elif raw_see is not None:
+                                        if parent_see is not None and parent_see > raw_see:
+                                            final_see = parent_see
+                                            ode_stats["retained_parent"] += 1
+                                            audit_records.append({
+                                                "cycle_id": selected_cycle_id,
+                                                "usn": usn,
+                                                "course_code": cc,
+                                                "change_type": "ODE SEE - RETAINED MAX",
+                                                "old_see": parent_see,
+                                                "new_see": final_see,
+                                                "reason": f"ODE Max Rule: Parent Cycle {src_cid} SEE ({parent_see}) > ODE SEE ({raw_see}). Retained {final_see} in Cycle {selected_cycle_id}."
+                                            })
+                                        else:
+                                            final_see = raw_see
+                                            ode_stats["upgraded"] += 1
+                                            audit_records.append({
+                                                "cycle_id": selected_cycle_id,
+                                                "usn": usn,
+                                                "course_code": cc,
+                                                "change_type": "ODE SEE - UPGRADED",
+                                                "old_see": parent_see if parent_see is not None else 0,
+                                                "new_see": final_see,
+                                                "reason": f"ODE Max Rule: ODE SEE ({raw_see}) >= Parent Cycle {src_cid} SEE ({parent_see}). Applied {final_see} in Cycle {selected_cycle_id}."
+                                            })
+
+                                records.append({"cycle_id": selected_cycle_id, "usn": usn, "course_code": cc, "see_raw": final_see, "exam_status": stat})
                             else:
                                 ignored_count += 1
                                 
@@ -761,7 +1029,22 @@ if show_see:
                         else:
                             for i in range(0, len(records), 500):
                                 supabase.table("student_results").upsert(records[i:i + 500]).execute()
-                            st.success(f"✅ Successfully uploaded {len(records)} valid SEE records.")
+
+                            if audit_records:
+                                for i in range(0, len(audit_records), 500):
+                                    try:
+                                        supabase.table("marks_audit_log").insert(audit_records[i:i + 500]).execute()
+                                    except:
+                                        pass
+
+                            st.success(f"✅ Successfully uploaded {len(records)} valid SEE records strictly into Cycle {selected_cycle_id}.")
+
+                            if is_ode_cycle:
+                                oc1, oc2, oc3 = st.columns(3)
+                                oc1.metric("⬆️ Upgraded (ODE ≥ Parent)", ode_stats["upgraded"])
+                                oc2.metric("🛡️ Retained Higher Parent SEE", ode_stats["retained_parent"])
+                                oc3.metric("🚫 Absent / MP / WH (ODE)", ode_stats["non_present"])
+
                             if ignored_count > 0:
                                 st.warning(f"⚠️ Blocked {ignored_count} unregistered records.")
 
@@ -776,15 +1059,53 @@ if show_see:
                     if not regs:
                         st.error(f"❌ Student {s_usn} is NOT registered for {s_cc}.")
                     else:
-                        supabase.table("student_results").upsert({"cycle_id": selected_cycle_id, "usn": s_usn, "course_code": s_cc, "see_raw": s_marks, "exam_status": s_stat}).execute()
-                        st.success("✅ Saved to Database.")
+                        final_manual_see = None if s_stat in ["ABSENT", "MALPRACTICE", "WITHHELD"] else s_marks
+                        info_msg = f"✅ Saved strictly to Cycle {selected_cycle_id}."
+
+                        if is_ode_cycle:
+                            parent_baseline = fetch_ode_parent_baseline(selected_cycle_id, parent_id)
+                            base = parent_baseline.get((s_usn, s_cc), {})
+                            parent_see = base.get("see_raw")
+                            src_cid = base.get("see_source_cycle")
+
+                            if s_stat == "PRESENT" and parent_see is not None and parent_see > s_marks:
+                                final_manual_see = parent_see
+                                info_msg = f"🛡️ ODE Max Rule Applied (Cycle {selected_cycle_id}): Parent Cycle {src_cid} SEE ({parent_see}) > ODE SEE ({s_marks}). Retained **{parent_see}**."
+                            elif s_stat == "PRESENT":
+                                info_msg = f"✅ ODE Max Rule Applied (Cycle {selected_cycle_id}): Saved ODE SEE **{s_marks}** (Parent SEE: {parent_see if parent_see is not None else 'N/A'})."
+                            else:
+                                info_msg = f"✅ Recorded **{s_stat}** strictly in ODE Cycle {selected_cycle_id}."
+
+                            try:
+                                supabase.table("marks_audit_log").insert({
+                                    "cycle_id": selected_cycle_id,
+                                    "usn": s_usn,
+                                    "course_code": s_cc,
+                                    "change_type": f"ODE SEE MANUAL - {s_stat}",
+                                    "old_see": parent_see if parent_see is not None else 0,
+                                    "new_see": final_manual_see if final_manual_see is not None else 0,
+                                    "reason": f"Manual ODE entry ({s_marks}, {s_stat}) vs Parent ({parent_see}) -> Final: {final_manual_see}"
+                                }).execute()
+                            except:
+                                pass
+
+                        supabase.table("student_results").upsert({
+                            "cycle_id": selected_cycle_id,
+                            "usn": s_usn,
+                            "course_code": s_cc,
+                            "see_raw": final_manual_see,
+                            "exam_status": s_stat
+                        }).execute()
+                        st.success(info_msg)
 
 # ----------------------------------------------------
-# TAB BLOCK: GRADING ENGINE (Used in Reg & Make-up)
+# TAB BLOCK: GRADING ENGINE (Used in ALL Contexts)
 # ----------------------------------------------------
 if show_grading:
     with t4:
         st.subheader("Result & Grading Processor")
+        if is_ode_cycle:
+            st.caption(f"Grades will be computed strictly for ODE Cycle {selected_cycle_id} using synced Parent CIE marks and Max-Rule ODE SEE marks.")
         if st.button("⚙️ Execute Master Grading Algorithm", type="primary"):
             with st.spinner("Processing ALL records (bypassing 1000 row limit)..."):
                 try:
@@ -832,7 +1153,7 @@ if show_grading:
                     for i in range(0, len(updates), 500):
                         supabase.table("student_results").upsert(updates[i:i + 500]).execute()
                         
-                    st.success(f"✅ Grading calculated for {len(updates)} records successfully!")
+                    st.success(f"✅ Grading calculated for {len(updates)} records in Cycle {selected_cycle_id} successfully!")
                 except Exception as e:
                     st.error(f"Error: {e}")
 
@@ -1237,9 +1558,8 @@ if show_mod:
 if show_ledgers:
     with t6:
         st.subheader("Generate Ledgers & Marks Cards")
-        st.info("VTU Compliance Mode Active: Subjects are dynamically bucketed by Semester. Regular and Supplementary Marks Cards/Ledgers are generated separately.")
+        st.info("VTU Compliance Mode Active: Subjects are dynamically bucketed by Semester. Regular, Supplementary, and ODE Marks Cards/Ledgers are generated separately.")
         
-        # 🟢 NEW: Override toggle for past cycles
         force_regular_calc = st.checkbox("✅ Force Full Calculations (Treat as Regular Semester)", value=False, help="Overrides the active semester check to calculate Grand Totals, %, and SGPA for past semesters.")
         
         if st.button("🖨️ Generate Master Ledgers & PDFs"):
@@ -1255,26 +1575,23 @@ if show_ledgers:
                         u, c = clean_str(r['usn']), clean_str(r['course_code'])
                         if u not in stu_courses:
                             stu_courses[u] = []
-                        stu_courses[u].append(c)
+                        if c not in stu_courses[u]:
+                            stu_courses[u].append(c)
 
                     res_data = fetch_all_records("student_results", filters={"cycle_id": selected_cycle_id})
                     res_map = {(clean_str(r['usn']), clean_str(r['course_code'])): r for r in res_data}
                     
-                    # 🟢 FIX: Fetch master students and filter out DISCONTINUED students
                     raw_stu_res = fetch_all_records("master_students", "*")
                     stu_res = [s for s in raw_stu_res if s.get('status', 'ACTIVE') != 'DISCONTINUED']
                     
-                    # Auto-detect student column names
                     student_sem_col = 'semester'
                     student_name_col = 'full_name'
                     if stu_res:
                         available_keys = stu_res[0].keys()
-                        # Detect Semester Column
                         for k in ['semester', 'current_sem', 'sem', 'current_semester', 'curr_sem', 'student_semester', 'semester_id']:
                             if k in available_keys:
                                 student_sem_col = k
                                 break
-                        # Detect Student Name Column
                         for k in ['full_name', 'name', 'student_name']:
                             if k in available_keys:
                                 student_name_col = k
@@ -1293,7 +1610,6 @@ if show_ledgers:
 
                     crs_data = fetch_all_records("master_courses", "*")
                     
-                    # Auto-detect course column names
                     course_sem_col = 'semester'
                     if crs_data:
                         available_course_keys = crs_data[0].keys()
@@ -1306,13 +1622,11 @@ if show_ledgers:
                     
                     ledger_rows = []
                     pdf_zip_buffer = io.BytesIO()
-                    branch_sem_courses_map = {} # Tracks unique courses per (Branch, Sem, Type)
+                    branch_sem_courses_map = {}
                     
                     with zipfile.ZipFile(pdf_zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
                         for usn, courses in stu_courses.items():
                             s_info = student_info_map.get(usn, {})
-                            
-                            # If student was filtered out (discontinued), skip their entire loop
                             if not s_info: continue 
                             
                             name = s_info.get('name', 'Unknown')
@@ -1324,14 +1638,12 @@ if show_ledgers:
                             course_sems = []
                             
                             for cc in courses:
-                                # Try DB first using the detected column (like semester_id)
                                 db_sem = crs_map.get(cc, {}).get(course_sem_col)
                                 c_sem = 0
                                 if pd.notna(db_sem) and str(db_sem).strip() != "":
                                     try: c_sem = int(float(db_sem))
                                     except: pass
                                 
-                                # Fallback to Smart Regex Extraction (e.g., 1BMATC201 -> 2)
                                 if c_sem <= 0:
                                     match = re.search(r'(\d)\d{1,2}[A-Za-z]*$', str(cc).strip())
                                     c_sem = int(match.group(1)) if match else 1
@@ -1342,22 +1654,19 @@ if show_ledgers:
                                     sem_buckets[c_sem] = []
                                 sem_buckets[c_sem].append(cc)
                             
-                            # Ensure we have a valid current semester for the student
                             if student_cur_sem <= 0:
                                 student_cur_sem = max(course_sems) if course_sems else 1
                             
                             # --- 2. PROCESS EACH SEMESTER BUCKET ---
                             for c_sem, bucket_courses in sem_buckets.items():
-                                is_regular_cycle = exam_type in ['Regular', 'Regular + Arrear (Concurrent)']
+                                is_regular_cycle = (not is_ode_cycle) and (exam_type in ['Regular', 'Regular + Arrear (Concurrent)'])
                                 is_regular = is_regular_cycle and (c_sem == student_cur_sem)
                                 
-                                # 🟢 FIX: Apply the manual override
                                 if force_regular_calc:
                                     is_regular = True
                                     
-                                reg_type_str = "REGULAR" if is_regular else "ARREAR"
+                                reg_type_str = "ODE" if (is_ode_cycle and not force_regular_calc) else ("REGULAR" if is_regular else "ARREAR")
                                 
-                                # Track courses for the Excel Ledger headers
                                 grouping_key = (branch, c_sem, reg_type_str)
                                 if grouping_key not in branch_sem_courses_map:
                                     branch_sem_courses_map[grouping_key] = set()
@@ -1375,15 +1684,18 @@ if show_ledgers:
                                     m_cie = safe_float(mc.get('max_cie'), 50.0)
                                     m_see = safe_float(mc.get('max_see'), 50.0)
                                     
-                                    # Use true max score (CIE+SEE) instead of total_marks hack to fix OMR percentages
                                     c_max = m_cie + m_see 
                                     is_internal_only = (m_see == 0.0)
                                     
                                     r = res_map.get((usn, cc))
                                     
-                                    see_missing = not r or pd.isna(r.get('see_raw')) or r.get('see_raw') is None if not is_internal_only else False
+                                    r_stat = clean_str(r.get('exam_status')) if r else ""
+                                    r_grd = clean_str(r.get('grade')) if r else ""
+                                    is_non_present = (r_stat in ['ABSENT', 'AB', 'MALPRACTICE', 'MP', 'WITHHELD', 'WH']) or (r_grd in ['AB', 'MP', 'WH'])
                                     
-                                    if see_missing or not r or r.get('grade') in ['PND', 'PENDING'] or r.get('exam_status') in ['PND', 'PENDING']:
+                                    see_missing = False if (is_internal_only or is_non_present) else (not r or pd.isna(r.get('see_raw')) or r.get('see_raw') is None)
+                                    
+                                    if see_missing or not r or r_grd in ['PND', 'PENDING', ''] or r_stat in ['PND', 'PENDING']:
                                         has_pending = True
                                         cie_disp = str(r['cie_marks']) if (r and pd.notna(r.get('cie_marks'))) else "PND"
                                         see_disp = "-" if is_internal_only else "PND"
@@ -1394,17 +1706,17 @@ if show_ledgers:
                                         see_val = r.get('see_scaled', 0)
                                         tot_val = r.get('total_marks', 0)
                                         grd_val = r.get('grade', 'F')
+                                        see_cell = "-" if (is_internal_only or is_non_present) else str(see_val)
                                         results_list.append({
                                             'code': cc, 'title': mc.get('title', cc), 'cr': cr, 'cie': str(cie_val), 
-                                            'see': str(see_val) if not is_internal_only else "-", 'tot': str(tot_val), 
+                                            'see': see_cell, 'tot': str(tot_val), 
                                             'grade': str(grd_val), 'gp': str(r.get('grade_points', 0)), 'pass': r.get('is_pass', False)
                                         })
-                                        ledger_dict.update({f"{cc}_CIE": cie_val, f"{cc}_SEE": "-" if is_internal_only else see_val, f"{cc}_Tot": tot_val, f"{cc}_Grd": grd_val})
+                                        ledger_dict.update({f"{cc}_CIE": cie_val, f"{cc}_SEE": see_cell, f"{cc}_Tot": tot_val, f"{cc}_Grd": grd_val})
                                         
                                         total_cr_attempted += cr
                                         total_gp_earned += (r.get('grade_points', 0) * cr)
                                         
-                                        # VTU RULE: Only add to Grand Total & Percentage if the course has > 0 credits
                                         if cr > 0:
                                             grand_tot += safe_float(tot_val, 0)
                                             max_tot += c_max
@@ -1412,7 +1724,6 @@ if show_ledgers:
                                         if r.get('is_pass', False): total_cred_earned += cr
                                         else: pass_flag = False
                                 
-                                # Calculations based on Regular vs Arrear
                                 sgpa = (total_gp_earned / total_cr_attempted) if total_cr_attempted > 0 else 0.0
                                 pct = (grand_tot / max_tot * 100) if max_tot > 0 else 0.0
                                 
@@ -1426,7 +1737,6 @@ if show_ledgers:
                                         'Overall_Grade': 'F' if has_pending or not pass_flag else ('O' if sgpa >= 9 else 'A+' if sgpa >= 8 else 'A' if sgpa >= 7 else 'B+' if sgpa >= 6 else 'B' if sgpa >= 5.5 else 'C' if sgpa >= 5 else 'P' if sgpa >= 4 else 'F')
                                     })
                                 else:
-                                    # For Arrears, no SGPA calculation is shown on the supplementary marks card
                                     ledger_dict.update({
                                         'SGPA': "N/A",
                                         'Result': "PENDING" if has_pending else ("PASS" if pass_flag else "FAIL"),
@@ -1438,14 +1748,16 @@ if show_ledgers:
                                 
                                 ledger_rows.append(ledger_dict)
                                 
-                                # Generate individual PDF
                                 pdf_buf = io.BytesIO()
                                 pdf_sgpa_param = sgpa if is_regular else 0.0
                                 generate_marks_card_pdf(pdf_buf, usn, name, results_list, pdf_sgpa_param, has_pending)
                                 
-                                # Save into neatly organized folders in the ZIP
-                                folder_name = "Regular_Marks_Cards" if is_regular else "Supplementary_Marks_Cards"
-                                file_suffix = "Regular" if is_regular else "Supplementary"
+                                if is_ode_cycle and not force_regular_calc:
+                                    folder_name, file_suffix = "ODE_Marks_Cards", "ODE"
+                                elif is_regular:
+                                    folder_name, file_suffix = "Regular_Marks_Cards", "Regular"
+                                else:
+                                    folder_name, file_suffix = "Supplementary_Marks_Cards", "Supplementary"
                                 zf.writestr(f"{folder_name}/Sem_{int(c_sem)}/{usn}_{file_suffix}.pdf", pdf_buf.getvalue())
 
                     ledger_zip = io.BytesIO()
@@ -1483,22 +1795,24 @@ if show_dashboard:
                     else:
                         df = pd.DataFrame(res_data)
                         
-                        # 🟢 FIX 1: Safely fetch students and ignore DISCONTINUED
                         raw_stu_data = fetch_all_records("master_students", "usn, branch_code, status")
                         active_stu_data = [s for s in raw_stu_data if str(s.get('status', 'ACTIVE')).strip().upper() != 'DISCONTINUED']
                         
-                        # 🟢 FIX 2: Create a bulletproof dictionary with clean uppercase USNs
                         branch_map = {str(r['usn']).strip().upper(): r.get('branch_code', 'UNKNOWN') for r in active_stu_data}
                         
-                        # 🟢 FIX 3: Clean the results dataframe USNs before mapping to prevent 'NaN' ghosting
                         df['clean_usn'] = df['usn'].astype(str).str.strip().str.upper()
                         df['Branch'] = df['clean_usn'].map(branch_map)
-                        
-                        # Filter out any results that belong to non-active/discontinued students
                         df = df[df['Branch'].notna()]
 
-                        # 🟢 NEW ROBUST MASK: Catches 'PND' grades OR completely blank/null SEE marks
-                        pending_mask = df['grade'].isin(['PND', 'PENDING', '', None]) | df['see_raw'].isna() | (df['see_raw'].astype(str).str.strip() == '')
+                        non_present_mask = (
+                            df['exam_status'].astype(str).str.strip().str.upper().isin(['ABSENT', 'AB', 'MALPRACTICE', 'MP', 'WITHHELD', 'WH'])
+                            | df['grade'].astype(str).str.strip().str.upper().isin(['AB', 'MP', 'WH'])
+                        )
+                        pending_mask = (~non_present_mask) & (
+                            df['grade'].isin(['PND', 'PENDING', '', None])
+                            | df['see_raw'].isna()
+                            | (df['see_raw'].astype(str).str.strip() == '')
+                        )
 
                         total_evals = len(df)
                         pending_evals = len(df[pending_mask])
@@ -1521,7 +1835,7 @@ if show_dashboard:
                             if not df_graded.empty:
                                 grade_counts = df_graded['grade'].value_counts().reset_index()
                                 grade_counts.columns = ['Grade', 'Count']
-                                grade_order = ['O', 'A+', 'A', 'B+', 'B', 'C', 'P', 'F', 'AB', 'MP', 'NP']
+                                grade_order = ['O', 'A+', 'A', 'B+', 'B', 'C', 'P', 'F', 'AB', 'MP', 'WH', 'NP']
                                 grade_counts['Grade'] = pd.Categorical(grade_counts['Grade'], categories=grade_order, ordered=True)
                                 st.bar_chart(grade_counts.sort_values('Grade').set_index('Grade')['Count'], color="#4CAF50")
 
@@ -1538,13 +1852,11 @@ if show_dashboard:
                         st.markdown("---")
                         st.subheader("⚠️ Actionable Alerts (Missing Marks)")
                         
-                        # 🟢 DETAILED TABLE FOR MISSING MARKS
                         pending_df = df[pending_mask].copy()
                         
                         if not pending_df.empty:
                             st.error(f"Found {pending_evals} evaluations missing SEE marks.")
                             
-                            # Format the table nicely for the UI
                             display_df = pending_df[['usn', 'course_code', 'cie_marks', 'see_raw']].copy()
                             display_df.rename(columns={
                                 'usn': 'USN', 
@@ -1554,11 +1866,8 @@ if show_dashboard:
                             }, inplace=True)
                             
                             display_df = display_df.sort_values(by=['Course Code', 'USN'])
-                            
-                            # Show the interactive table
                             st.dataframe(display_df, use_container_width=True, hide_index=True)
                             
-                            # Add a Download CSV button
                             csv = display_df.to_csv(index=False).encode('utf-8')
                             st.download_button(
                                 label="📥 Download Pending List (CSV)",
@@ -1582,12 +1891,10 @@ if show_reval:
 
         rev_tabs = st.tabs(["📂 Bulk Revaluation Upload", "📝 Manual Entry"])
 
-        # --- HELPER: Fetch Grading Context ---
         def fetch_reval_context():
             db_res = fetch_all_records("student_results", filters={"cycle_id": selected_cycle_id})
             db_map = {(str(r['usn']).strip().upper(), str(r['course_code']).strip().upper()): r for r in db_res}
 
-            # Get True Original Marks from Audit Log
             audit_res = fetch_all_records("marks_audit_log", "usn, course_code, old_see, created_at", filters={"cycle_id": selected_cycle_id})
             audit_df = pd.DataFrame(audit_res)
             true_original_map = {}
@@ -1607,7 +1914,6 @@ if show_reval:
             
             return db_map, true_original_map, crs_map, branch_map, pg_branches
 
-        # --- SUB-TAB 1: BULK REVALUATION UPLOAD ---
         with rev_tabs[0]:
             st.markdown("#### Process Bulk Revaluation Marks")
             
@@ -1643,7 +1949,6 @@ if show_reval:
                                     current_db_see = safe_float(db_row.get('see_raw'), 0)
                                     old_grade = db_row.get('grade')
 
-                                    # Compare against the true original evaluator mark (if exists), otherwise current mark
                                     true_orig_see = true_original_map.get((u, c), current_db_see)
                                     mark_diff = abs(rv_mark - true_orig_see)
 
@@ -1656,7 +1961,6 @@ if show_reval:
                                             "new_see": rv_mark, "new_grade": "FROZEN",
                                             "reason": f"RV Diff is {mark_diff} (Orig:{true_orig_see}, RV:{rv_mark}). Escalate to 3rd Val."
                                         })
-                                        # Freeze the grade pending 3rd Valuation
                                         updates_list.append({
                                             "cycle_id": selected_cycle_id, "usn": u, "course_code": c,
                                             "see_raw": rv_mark, "grade": "FROZEN"
@@ -1699,7 +2003,6 @@ if show_reval:
                                 else:
                                     stats["ignored_unregistered"] += 1
 
-                            # Save to Database
                             if audit_list:
                                 if updates_list:
                                     for i in range(0, len(updates_list), 500):
@@ -1720,7 +2023,6 @@ if show_reval:
                         except Exception as e:
                             st.error(f"Processing Error: {e}")
 
-        # --- SUB-TAB 2: MANUAL ENTRY ---
         with rev_tabs[1]:
             st.markdown("#### Individual Revaluation Entry")
             st.write("Manually override a specific student's SEE mark for revaluation. The >15 rule applies automatically.")
@@ -1801,7 +2103,6 @@ if show_reval:
                                             }
                                             st.info(f"➖ Ignored. The original mark ({true_orig_see}) was higher than or equal to the RV mark ({rv_mark}).")
                                             
-                                    # Execute DB writes
                                     if payload: supabase.table("student_results").upsert(payload).execute()
                                     if audit_payload: 
                                         try: supabase.table("marks_audit_log").insert(audit_payload).execute()
