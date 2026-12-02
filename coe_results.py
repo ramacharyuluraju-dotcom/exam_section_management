@@ -931,49 +931,66 @@ if show_see:
                         regs = fetch_all_records("course_registrations", "usn, course_code", {"cycle_id": selected_cycle_id})
                         valid_pairs = set((str(r['usn']).strip().upper(), str(r['course_code']).strip().upper()) for r in regs)
                         
-                        records, ignored_count = [], 0
+                        unique_records = {}
+                        ignored_count, dup_count = 0, 0
+
                         for _, r in df_see.iterrows():
                             usn, cc = clean_str(r[usn_col]), clean_str(r[cc_col])
                             if (usn, cc) in valid_pairs:
-                                stat = clean_str(r[stat_col]) if stat_col else "PRESENT"
-                                if not stat or stat == "NAN":
-                                    stat = "PRESENT"
-                                m_val = str(r[m_col]).strip().upper()
+                                raw_stat = clean_str(r[stat_col]) if stat_col else "PRESENT"
+                                m_val = str(r[m_col]).strip().upper() if pd.notna(r[m_col]) else ""
                                 raw_see = None
                                 
-                                if m_val in ['AB', 'ABSENT'] or stat in ['AB', 'ABSENT']:
+                                if m_val in ['AB', 'ABSENT'] or raw_stat in ['AB', 'ABSENT', 'A']:
                                     stat = 'ABSENT'
                                     raw_see = None
-                                elif m_val in ['MP', 'MAL', 'MALPRACTICE'] or stat in ['MP', 'MAL', 'MALPRACTICE']:
+                                elif m_val in ['MP', 'MAL', 'MALPRACTICE'] or raw_stat in ['MP', 'MAL', 'MALPRACTICE']:
                                     stat = 'MALPRACTICE'
                                     raw_see = None
-                                elif m_val in ['WH', 'WITHHELD'] or stat in ['WH', 'WITHHELD']:
+                                elif m_val in ['WH', 'WITHHELD'] or raw_stat in ['WH', 'WITHHELD']:
                                     stat = 'WITHHELD'
                                     raw_see = None
-                                elif pd.notna(r[m_col]) and m_val != 'NAN' and m_val != '':
-                                    try:
-                                        raw_see = float(m_val)
-                                    except:
-                                        raw_see = None
+                                else:
+                                    stat = 'PRESENT'
+                                    if m_val not in ['NAN', 'NONE', '']:
+                                        try:
+                                            val_float = float(m_val)
+                                            if not (math.isnan(val_float) or math.isinf(val_float)):
+                                                raw_see = val_float
+                                        except:
+                                            raw_see = None
 
-                                records.append({
-                                    "cycle_id": selected_cycle_id,
+                                if (usn, cc) in unique_records:
+                                    dup_count += 1
+
+                                unique_records[(usn, cc)] = {
+                                    "cycle_id": int(selected_cycle_id),
                                     "usn": usn,
                                     "course_code": cc,
                                     "see_raw": raw_see,
                                     "exam_status": stat
-                                })
+                                }
                             else:
                                 ignored_count += 1
                                 
+                        records = list(unique_records.values())
+
                         if not records:
-                            st.error("❌ Upload Failed. No valid records.")
+                            st.error("❌ Upload Failed. No valid registered records found.")
                         else:
-                            for i in range(0, len(records), 500):
-                                supabase.table("student_results").upsert(records[i:i + 500]).execute()
-                            st.success(f"✅ Successfully uploaded {len(records)} valid SEE records strictly into Cycle {selected_cycle_id}.")
-                            if ignored_count > 0:
-                                st.warning(f"⚠️ Blocked {ignored_count} unregistered records.")
+                            try:
+                                for i in range(0, len(records), 500):
+                                    supabase.table("student_results").upsert(
+                                        records[i:i + 500],
+                                        on_conflict="cycle_id,usn,course_code"
+                                    ).execute()
+                                st.success(f"✅ Successfully uploaded {len(records)} valid SEE records strictly into Cycle {selected_cycle_id}.")
+                                if dup_count > 0:
+                                    st.info(f"ℹ️ Deduplicated {dup_count} duplicate USN + Course Code row(s) in the CSV (kept the last entry).")
+                                if ignored_count > 0:
+                                    st.warning(f"⚠️ Blocked {ignored_count} unregistered records.")
+                            except Exception as e:
+                                st.error(f"❌ Supabase Upsert Error: {e}")
 
         with col_s2:
             with st.form("manual_see"):
@@ -986,15 +1003,21 @@ if show_see:
                     if not regs:
                         st.error(f"❌ Student {s_usn} is NOT registered for {s_cc}.")
                     else:
-                        final_manual_see = None if s_stat in ["ABSENT", "MALPRACTICE", "WITHHELD"] else s_marks
-                        supabase.table("student_results").upsert({
-                            "cycle_id": selected_cycle_id,
-                            "usn": s_usn,
-                            "course_code": s_cc,
-                            "see_raw": final_manual_see,
-                            "exam_status": s_stat
-                        }).execute()
-                        st.success(f"✅ Saved strictly to Cycle {selected_cycle_id}.")
+                        try:
+                            final_manual_see = None if s_stat in ["ABSENT", "MALPRACTICE", "WITHHELD"] else s_marks
+                            supabase.table("student_results").upsert(
+                                {
+                                    "cycle_id": int(selected_cycle_id),
+                                    "usn": s_usn,
+                                    "course_code": s_cc,
+                                    "see_raw": final_manual_see,
+                                    "exam_status": s_stat
+                                },
+                                on_conflict="cycle_id,usn,course_code"
+                            ).execute()
+                            st.success(f"✅ Saved strictly to Cycle {selected_cycle_id}.")
+                        except Exception as e:
+                            st.error(f"❌ Supabase Save Error: {e}")
 
 # ----------------------------------------------------
 # TAB BLOCK: GRADING ENGINE (Used in ALL Contexts)
